@@ -7,6 +7,10 @@
 #include <algorithm>
 #include <numeric>
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 #define QWEN3_TTS_MAX_NODES 16384
 
 namespace qwen3_tts {

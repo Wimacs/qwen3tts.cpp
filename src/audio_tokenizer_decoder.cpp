@@ -6,6 +6,7 @@
 #include <cstring>
 #include <algorithm>
 #include <numeric>
+#include <vector>
 
 #define QWEN3_TTS_DEC_MAX_NODES 32768
 
@@ -41,26 +42,68 @@ void AudioTokenizerDecoder::normalize_codebooks() {
     const float epsilon = 1e-5f;
     
     auto normalize_codebook = [epsilon](struct ggml_tensor * codebook, struct ggml_tensor * usage, const char *) {
-        if (!codebook || !usage || !codebook->data || !usage->data) return;
-        
-        int64_t codebook_dim = codebook->ne[0];
-        int64_t codebook_size = codebook->ne[1];
-        
-        ggml_fp16_t * cb_data = (ggml_fp16_t *)codebook->data;
-        float * usage_data = (float *)usage->data;
-        
-        for (int64_t emb_idx = 0; emb_idx < codebook_size; ++emb_idx) {
-            float u = usage_data[emb_idx];
-            if (u < epsilon) u = epsilon;
-            float inv_u = 1.0f / u;
-            
-            for (int64_t dim_idx = 0; dim_idx < codebook_dim; ++dim_idx) {
-                int64_t mem_idx = dim_idx + emb_idx * codebook_dim;
-                float val = ggml_fp16_to_fp32(cb_data[mem_idx]);
-                cb_data[mem_idx] = ggml_fp32_to_fp16(val * inv_u);
-            }
+        if (!codebook || !usage) {
+            return;
         }
-        
+
+        const int64_t codebook_dim = codebook->ne[0];
+        const int64_t codebook_size = codebook->ne[1];
+        if (codebook_dim <= 0 || codebook_size <= 0) {
+            return;
+        }
+
+        std::vector<float> usage_data((size_t) codebook_size);
+        if (usage->type == GGML_TYPE_F32) {
+            ggml_backend_tensor_get(usage, usage_data.data(), 0, usage_data.size() * sizeof(float));
+        } else if (usage->type == GGML_TYPE_F16) {
+            std::vector<ggml_fp16_t> usage_half(usage_data.size());
+            ggml_backend_tensor_get(usage, usage_half.data(), 0, usage_half.size() * sizeof(ggml_fp16_t));
+            for (size_t i = 0; i < usage_data.size(); ++i) {
+                usage_data[i] = ggml_fp16_to_fp32(usage_half[i]);
+            }
+        } else {
+            return;
+        }
+
+        const size_t cb_elems = (size_t) codebook_dim * (size_t) codebook_size;
+        if (codebook->type == GGML_TYPE_F16) {
+            std::vector<ggml_fp16_t> cb_data(cb_elems);
+            ggml_backend_tensor_get(codebook, cb_data.data(), 0, cb_data.size() * sizeof(ggml_fp16_t));
+
+            for (int64_t emb_idx = 0; emb_idx < codebook_size; ++emb_idx) {
+                float u = usage_data[(size_t) emb_idx];
+                if (u < epsilon) {
+                    u = epsilon;
+                }
+                const float inv_u = 1.0f / u;
+
+                for (int64_t dim_idx = 0; dim_idx < codebook_dim; ++dim_idx) {
+                    const size_t mem_idx = (size_t) dim_idx + (size_t) emb_idx * (size_t) codebook_dim;
+                    const float val = ggml_fp16_to_fp32(cb_data[mem_idx]);
+                    cb_data[mem_idx] = ggml_fp32_to_fp16(val * inv_u);
+                }
+            }
+
+            ggml_backend_tensor_set(codebook, cb_data.data(), 0, cb_data.size() * sizeof(ggml_fp16_t));
+        } else if (codebook->type == GGML_TYPE_F32) {
+            std::vector<float> cb_data(cb_elems);
+            ggml_backend_tensor_get(codebook, cb_data.data(), 0, cb_data.size() * sizeof(float));
+
+            for (int64_t emb_idx = 0; emb_idx < codebook_size; ++emb_idx) {
+                float u = usage_data[(size_t) emb_idx];
+                if (u < epsilon) {
+                    u = epsilon;
+                }
+                const float inv_u = 1.0f / u;
+
+                for (int64_t dim_idx = 0; dim_idx < codebook_dim; ++dim_idx) {
+                    const size_t mem_idx = (size_t) dim_idx + (size_t) emb_idx * (size_t) codebook_dim;
+                    cb_data[mem_idx] *= inv_u;
+                }
+            }
+
+            ggml_backend_tensor_set(codebook, cb_data.data(), 0, cb_data.size() * sizeof(float));
+        }
     };
     
     normalize_codebook(model_.vq_first_codebook, model_.vq_first_usage, "first");
@@ -315,6 +358,9 @@ bool AudioTokenizerDecoder::load_model(const std::string & model_path) {
         }
     }
     
+    // Keep decoder weights in the preferred device buffer (Vulkan when available).
+    // Codebook normalization uses backend tensor get/set, so host pointer access
+    // is not required.
     if (!load_tensor_data_from_file(model_path, gguf_ctx, model_.ctx,
                                      model_.tensors, model_.buffer, error_msg_,
                                      GGML_BACKEND_DEVICE_TYPE_IGPU)) {
@@ -328,16 +374,6 @@ bool AudioTokenizerDecoder::load_model(const std::string & model_path) {
     }
     
     normalize_codebooks();
-    // Codebooks are normalized in host memory; sync once to backend tensors.
-    auto upload_if_present = [](struct ggml_tensor * t) {
-        if (t && t->data) {
-            ggml_backend_tensor_set(t, t->data, 0, ggml_nbytes(t));
-        }
-    };
-    upload_if_present(model_.vq_first_codebook);
-    for (int i = 0; i < 15; ++i) {
-        upload_if_present(model_.vq_rest_codebook[i]);
-    }
     
     state_.backend = init_preferred_backend("AudioTokenizerDecoder", &error_msg_);
     if (!state_.backend) {
@@ -495,7 +531,15 @@ struct ggml_tensor * AudioTokenizerDecoder::apply_upsample_block(struct ggml_con
     int64_t channels = x->ne[1];
     
      struct ggml_tensor * x_2d = ggml_reshape_2d(ctx, x, seq_len, channels);
-     x_2d = ggml_conv_transpose_1d(ctx, block.conv_w, x_2d, 2, 0, 1);
+     struct ggml_tensor * conv_w = block.conv_w;
+     if (conv_w && conv_w->type != GGML_TYPE_F32) {
+         // Vulkan CONV_TRANSPOSE_1D currently requires F32/F32 inputs.
+         conv_w = ggml_cast(ctx, conv_w, GGML_TYPE_F32);
+     }
+     if (x_2d->type != GGML_TYPE_F32) {
+         x_2d = ggml_cast(ctx, x_2d, GGML_TYPE_F32);
+     }
+     x_2d = ggml_conv_transpose_1d(ctx, conv_w, x_2d, 2, 0, 1);
      
      int64_t new_seq_len = x_2d->ne[0];
      x = ggml_reshape_3d(ctx, x_2d, new_seq_len, channels, 1);
@@ -593,7 +637,15 @@ struct ggml_tensor * AudioTokenizerDecoder::apply_decoder_block(struct ggml_cont
      int kernel_size = block.conv_t_w->ne[0];
      
      struct ggml_tensor * x_2d = ggml_reshape_2d(ctx, x, seq_len, in_channels);
-     x_2d = ggml_conv_transpose_1d(ctx, block.conv_t_w, x_2d, upsample_rate, 0, 1);
+     struct ggml_tensor * conv_t_w = block.conv_t_w;
+     if (conv_t_w && conv_t_w->type != GGML_TYPE_F32) {
+         // Vulkan CONV_TRANSPOSE_1D currently requires F32/F32 inputs.
+         conv_t_w = ggml_cast(ctx, conv_t_w, GGML_TYPE_F32);
+     }
+     if (x_2d->type != GGML_TYPE_F32) {
+         x_2d = ggml_cast(ctx, x_2d, GGML_TYPE_F32);
+     }
+     x_2d = ggml_conv_transpose_1d(ctx, conv_t_w, x_2d, upsample_rate, 0, 1);
      
      int64_t new_seq_len = x_2d->ne[0];
      x = ggml_reshape_3d(ctx, x_2d, new_seq_len, out_channels, 1);

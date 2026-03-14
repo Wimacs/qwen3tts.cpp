@@ -160,9 +160,24 @@ bool load_tensor_data_from_file(
     std::string & error_msg,
     enum ggml_backend_dev_type preferred_backend_type
 ) {
-    ggml_backend_t backend = ggml_backend_init_by_type(preferred_backend_type, nullptr);
+    ggml_backend_t backend = nullptr;
+    auto try_backend = [&backend](enum ggml_backend_dev_type type) {
+        if (!backend) {
+            backend = ggml_backend_init_by_type(type, nullptr);
+        }
+    };
+
+    try_backend(preferred_backend_type);
+
+    // For non-CPU preferred backends, preserve the same fallback order used by
+    // runtime backend selection so model buffers can land on a discrete GPU.
     if (!backend && preferred_backend_type != GGML_BACKEND_DEVICE_TYPE_CPU) {
-        backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        try_backend(GGML_BACKEND_DEVICE_TYPE_IGPU);
+        try_backend(GGML_BACKEND_DEVICE_TYPE_GPU);
+        try_backend(GGML_BACKEND_DEVICE_TYPE_ACCEL);
+    }
+    if (!backend) {
+        try_backend(GGML_BACKEND_DEVICE_TYPE_CPU);
     }
     if (!backend) {
         error_msg = "Failed to initialize backend for GGUF tensor loader";
